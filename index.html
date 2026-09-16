@@ -2,46 +2,165 @@
 <html lang="zh-CN">
 <head>
   <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no, maximum-scale=1.0">
-  <title>我的 TODO List</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#f4f6f5">
+  <title>我的 TODO</title>
   <link rel="stylesheet" href="style.css">
-  <link href="https://fonts.googleapis.com/css?family=Noto+Sans+JP:400,700&display=swap" rel="stylesheet">
 </head>
 <body>
-  <div class="container">
-    <header>
-      <h1>我的 TODO List</h1>
-      <div class="github-config">
-        <div class="token-input-group">
-          <label for="github-token">GitHub Token:</label>
-          <div class="token-input-wrapper">
-            <input type="password" id="github-token" placeholder="ghp_xxx" value="ghp_xxx">
-            <button type="button" id="clear-token-btn" title="清除Token">×</button>
-          </div>
-          <small>用于同步数据到GitHub，格式：ghp_xxx</small>
+  <div class="app-shell">
+    <header class="app-header">
+      <div class="brand-block">
+        <p class="brand-kicker">MY TODO</p>
+        <div class="brand-row">
+          <h1>把事情推进一点</h1>
+          <span id="sync-indicator" class="sync-indicator" data-state="local">仅本地</span>
         </div>
-        <button id="sync-btn">同步到 GitHub</button>
+        <p id="repo-label" class="repo-label">尚未连接 GitHub 仓库</p>
       </div>
-      <p id="sync-status"></p>
+      <div class="header-actions">
+        <button type="button" id="pull-btn" class="button button-quiet">拉取</button>
+        <button type="button" id="sync-btn" class="button button-primary">同步</button>
+        <button type="button" id="settings-btn" class="button button-quiet">设置</button>
+      </div>
     </header>
-    <nav class="tabs">
-      <button id="tab-active" class="tab active">进行中</button>
-      <button id="tab-completed" class="tab">已完成</button>
-    </nav>
+
     <main>
-      <section id="todo-list"></section>
-      <section id="add-todo">
-        <input type="text" id="new-todo-title" placeholder="添加新任务...">
-        <select id="new-todo-priority">
-          <option value="medium" selected>中</option>
-          <option value="high">高</option>
-          <option value="low">低</option>
-        </select>
-        <input type="text" id="new-todo-desc" placeholder="备注（可选）">
-        <button id="add-todo-btn">添加</button>
+      <section class="composer" aria-labelledby="composer-title">
+        <div class="composer-heading">
+          <div>
+            <h2 id="composer-title">新任务</h2>
+            <p>输入标题后按 Enter，即可快速加入列表。</p>
+          </div>
+          <span class="shortcut-hint"><kbd>N</kbd> 快速聚焦</span>
+        </div>
+        <form id="add-todo" novalidate>
+          <div class="field field-title">
+            <label for="new-todo-title">任务标题</label>
+            <input type="text" id="new-todo-title" name="title" maxlength="120" placeholder="接下来要做什么？" autocomplete="off" required>
+            <p id="title-error" class="field-error" hidden>请输入任务标题</p>
+          </div>
+          <div class="field field-priority">
+            <label for="new-todo-priority">优先级</label>
+            <select id="new-todo-priority" name="priority">
+              <option value="medium" selected>普通</option>
+              <option value="high">优先</option>
+              <option value="low">稍后</option>
+            </select>
+          </div>
+          <div class="field field-note">
+            <label for="new-todo-desc">备注</label>
+            <input type="text" id="new-todo-desc" name="desc" maxlength="300" placeholder="补充背景、链接或下一步（可选）" autocomplete="off">
+          </div>
+          <button id="add-todo-btn" class="button button-primary add-button" type="submit">添加任务</button>
+        </form>
+      </section>
+
+      <section class="workspace" aria-labelledby="list-title">
+        <div class="list-toolbar">
+          <div class="tabs" role="tablist" aria-label="任务状态">
+            <button id="tab-active" class="tab active" type="button" role="tab" aria-selected="true">
+              进行中 <span id="active-count" class="tab-count">0</span>
+            </button>
+            <button id="tab-completed" class="tab" type="button" role="tab" aria-selected="false">
+              已完成 <span id="completed-count" class="tab-count">0</span>
+            </button>
+          </div>
+          <div class="view-tools">
+            <label class="search-field" for="search-input">
+              <span>搜索</span>
+              <input id="search-input" type="search" placeholder="标题或备注 /" autocomplete="off">
+            </label>
+            <label class="priority-filter" for="priority-filter">
+              <span class="visually-hidden">筛选优先级</span>
+              <select id="priority-filter">
+                <option value="all">全部优先级</option>
+                <option value="high">优先</option>
+                <option value="medium">普通</option>
+                <option value="low">稍后</option>
+              </select>
+            </label>
+          </div>
+        </div>
+        <div id="todo-stats" class="todo-stats" aria-live="polite"></div>
+        <section id="todo-list" class="todo-list" aria-label="任务列表"></section>
       </section>
     </main>
   </div>
+
+  <dialog id="settings-dialog" class="dialog">
+    <form id="settings-form" class="dialog-panel" method="dialog">
+      <div class="dialog-header">
+        <div>
+          <p class="dialog-kicker">GITHUB</p>
+          <h2>同步设置</h2>
+        </div>
+        <button type="button" class="icon-button" data-close-dialog="settings-dialog" aria-label="关闭设置">关闭</button>
+      </div>
+      <p class="dialog-intro">配置保存于当前浏览器。Token 仅用于直接读取和更新你的仓库。</p>
+      <div class="settings-grid">
+        <div class="field">
+          <label for="github-owner">GitHub 用户名或组织名</label>
+          <input id="github-owner" name="owner" type="text" placeholder="octocat" autocomplete="username" required>
+        </div>
+        <div class="field">
+          <label for="github-repo">仓库名</label>
+          <input id="github-repo" name="repo" type="text" placeholder="my-todo-data" required>
+        </div>
+        <div class="field field-wide">
+          <label for="github-token">Personal Access Token</label>
+          <div class="token-field">
+            <input id="github-token" name="token" type="password" placeholder="github_pat_... 或 ghp_..." autocomplete="off">
+            <button id="toggle-token-btn" class="button button-quiet" type="button">显示</button>
+          </div>
+          <p class="field-help">公开仓库拉取时可留空；同步写入需要 Contents 读写权限。</p>
+        </div>
+        <label class="check-field field-wide">
+          <input id="remember-token" name="rememberToken" type="checkbox">
+          <span>在此设备记住 Token（仅建议私人设备开启）</span>
+        </label>
+      </div>
+      <p id="settings-error" class="dialog-error" hidden></p>
+      <div class="dialog-actions">
+        <button type="button" id="clear-config-btn" class="button button-danger-quiet">清除配置</button>
+        <div class="dialog-actions-right">
+          <button type="button" data-close-dialog="settings-dialog" class="button button-quiet">取消</button>
+          <button type="submit" class="button button-primary">保存设置</button>
+        </div>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="detail-dialog" class="dialog">
+    <div id="detail-content" class="dialog-panel detail-panel"></div>
+  </dialog>
+
+  <dialog id="manual-sync-dialog" class="dialog">
+    <div class="dialog-panel">
+      <div class="dialog-header">
+        <div>
+          <p class="dialog-kicker">备份方案</p>
+          <h2>手动保存数据</h2>
+        </div>
+        <button type="button" class="icon-button" data-close-dialog="manual-sync-dialog" aria-label="关闭">关闭</button>
+      </div>
+      <p class="dialog-intro">自动同步失败。你仍可下载或复制数据，再手动更新仓库中的 todo.json。</p>
+      <textarea id="manual-sync-data" class="data-preview" readonly aria-label="Todo JSON 数据"></textarea>
+      <div class="dialog-actions">
+        <span></span>
+        <div class="dialog-actions-right">
+          <button type="button" id="copy-data-btn" class="button button-quiet">复制数据</button>
+          <button type="button" id="download-data-btn" class="button button-primary">下载 todo.json</button>
+        </div>
+      </div>
+    </div>
+  </dialog>
+
+  <div id="toast" class="toast" role="status" aria-live="polite" hidden>
+    <span id="toast-message"></span>
+    <button id="toast-action" type="button" hidden>撤销</button>
+  </div>
+
   <script src="main.js"></script>
 </body>
 </html>

@@ -1,899 +1,1019 @@
-// todo 数据结构示例：
-// {
-//   id, title, desc, priority, createdAt, completedAt, children: [], level
-// }
+const LEGACY_TODO_KEY = 'my_todo_list';
+const CONFIG_KEY = 'my_todo_github_config_v2';
+const TOKEN_KEY = 'my_todo_github_token_v2';
+const DATA_KEY_PREFIX = 'my_todo_data_v2';
+const DIRTY_KEY_PREFIX = 'my_todo_dirty_v2';
+const COLLAPSE_KEY_PREFIX = 'my_todo_collapse_v2';
 
-const TODO_STORAGE_KEY = 'my_todo_list';
 let todos = [];
-let currentTab = 'active'; // active | completed
-const COLLAPSE_KEY = 'my_todo_collapse';
-let collapseState = {};
+let config = { owner: '', repo: '' };
+let currentTab = 'active';
+let searchQuery = '';
+let priorityFilter = 'all';
+let dirty = false;
+let collapsedIds = new Set();
+let childComposerFor = null;
+let toastTimer = null;
 
-// 从 todo.json 加载数据
-async function loadTodosFromJson() {
+function workspaceId(targetConfig = config) {
+  if (!targetConfig.owner || !targetConfig.repo) return 'local';
+  return `${targetConfig.owner}/${targetConfig.repo}`.toLowerCase();
+}
+
+function storageKey(prefix, targetConfig = config) {
+  return `${prefix}:${workspaceId(targetConfig)}`;
+}
+
+function loadConfig() {
   try {
-    const response = await fetch('todo.json');
-    if (response.ok) {
-      const data = await response.json();
-      todos = data;
-      // 同时保存到 localStorage 作为备份
-      localStorage.setItem(TODO_STORAGE_KEY, JSON.stringify(todos));
-      return true;
+    const saved = JSON.parse(localStorage.getItem(CONFIG_KEY) || '{}');
+    config = {
+      owner: typeof saved.owner === 'string' ? saved.owner.trim() : '',
+      repo: typeof saved.repo === 'string' ? saved.repo.trim() : ''
+    };
+  } catch {
+    config = { owner: '', repo: '' };
+  }
+
+  const legacyToken = localStorage.getItem('github_token');
+  if (legacyToken && legacyToken !== 'ghp_xxx' && !localStorage.getItem(TOKEN_KEY)) {
+    sessionStorage.setItem(TOKEN_KEY, legacyToken);
+    localStorage.removeItem('github_token');
+  }
+}
+
+function getToken() {
+  return sessionStorage.getItem(TOKEN_KEY) || localStorage.getItem(TOKEN_KEY) || '';
+}
+
+function setToken(token, remember) {
+  localStorage.removeItem(TOKEN_KEY);
+  sessionStorage.removeItem(TOKEN_KEY);
+  if (!token) return;
+  (remember ? localStorage : sessionStorage).setItem(TOKEN_KEY, token);
+}
+
+function normalizeTodo(todo, level = 1) {
+  if (!todo || typeof todo !== 'object') return null;
+  const title = typeof todo.title === 'string' ? todo.title.trim() : '';
+  if (!title) return null;
+  const priority = ['high', 'medium', 'low'].includes(todo.priority) ? todo.priority : 'medium';
+  const children = Array.isArray(todo.children)
+    ? todo.children.map(child => normalizeTodo(child, level + 1)).filter(Boolean)
+    : [];
+  return {
+    id: typeof todo.id === 'string' && todo.id ? todo.id : genId(),
+    title,
+    desc: typeof todo.desc === 'string' ? todo.desc : '',
+    priority,
+    createdAt: Number.isFinite(Number(todo.createdAt)) ? Number(todo.createdAt) : Date.now(),
+    completedAt: todo.completedAt ? Number(todo.completedAt) : null,
+    children,
+    level
+  };
+}
+
+function normalizeTodos(value) {
+  if (!Array.isArray(value)) throw new Error('todo.json 的内容不是任务数组');
+  return value.map(todo => normalizeTodo(todo)).filter(Boolean);
+}
+
+function cleanTodos(list = todos, level = 1) {
+  return list.map(todo => ({
+    id: todo.id,
+    title: todo.title,
+    desc: todo.desc || '',
+    priority: todo.priority,
+    createdAt: todo.createdAt,
+    completedAt: todo.completedAt || null,
+    children: cleanTodos(todo.children || [], level + 1),
+    level
+  }));
+}
+
+async function loadInitialTodos() {
+  const activeKey = storageKey(DATA_KEY_PREFIX);
+  let stored = localStorage.getItem(activeKey);
+
+  if (!stored) {
+    const legacy = localStorage.getItem(LEGACY_TODO_KEY);
+    if (legacy) {
+      stored = legacy;
+      localStorage.setItem(activeKey, legacy);
     }
-  } catch (error) {
-    console.error('从 todo.json 加载数据失败:', error);
   }
-  return false;
-}
 
-// 从 localStorage 加载数据（备用方案）
-function loadTodosFromLocalStorage() {
-  const data = localStorage.getItem(TODO_STORAGE_KEY);
-  if (data) {
-    todos = JSON.parse(data);
+  if (stored) {
+    try {
+      todos = normalizeTodos(JSON.parse(stored));
+    } catch (error) {
+      console.warn('本地任务数据损坏，改为加载初始数据。', error);
+      todos = await loadBundledTodos();
+    }
   } else {
-    todos = [];
+    todos = await loadBundledTodos();
+    persistTodos(false);
+  }
+
+  dirty = localStorage.getItem(storageKey(DIRTY_KEY_PREFIX)) === 'true';
+  loadCollapseState();
+}
+
+async function loadBundledTodos() {
+  try {
+    const response = await fetch('todo.json', { cache: 'no-store' });
+    if (!response.ok) return [];
+    return normalizeTodos(await response.json());
+  } catch {
+    return [];
   }
 }
 
-async function loadTodos() {
-  // 优先从 todo.json 加载，失败则从 localStorage 加载
-  const success = await loadTodosFromJson();
-  if (!success) {
-    loadTodosFromLocalStorage();
-  }
+function persistTodos(markDirty = true) {
+  localStorage.setItem(storageKey(DATA_KEY_PREFIX), JSON.stringify(cleanTodos()));
+  if (markDirty) setDirty(true);
 }
 
-function saveTodos() {
-  // 保存到 localStorage
-  localStorage.setItem(TODO_STORAGE_KEY, JSON.stringify(todos));
+function setDirty(nextDirty) {
+  dirty = nextDirty;
+  localStorage.setItem(storageKey(DIRTY_KEY_PREFIX), String(nextDirty));
+  renderConnectionState();
 }
 
 function loadCollapseState() {
-  const data = localStorage.getItem(COLLAPSE_KEY);
-  if (data) collapseState = JSON.parse(data);
-  else collapseState = {};
+  try {
+    collapsedIds = new Set(JSON.parse(localStorage.getItem(storageKey(COLLAPSE_KEY_PREFIX)) || '[]'));
+  } catch {
+    collapsedIds = new Set();
+  }
 }
+
 function saveCollapseState() {
-  localStorage.setItem(COLLAPSE_KEY, JSON.stringify(collapseState));
+  localStorage.setItem(storageKey(COLLAPSE_KEY_PREFIX), JSON.stringify([...collapsedIds]));
 }
 
 function render() {
   const list = document.getElementById('todo-list');
-  list.innerHTML = '';
-  const filtered = filterTodosByTab(todos, currentTab);
-  renderStats(filtered);
-  filtered.forEach(todo => {
-    list.appendChild(renderTodoItem(todo));
+  list.replaceChildren();
+
+  const visible = todos.filter(todo => {
+    const matchesTab = currentTab === 'active' ? !todo.completedAt : Boolean(todo.completedAt);
+    return matchesTab && matchesTodoTree(todo);
   });
-  // 新增：切换到已完成时隐藏添加新任务区域
-  const addTodoSection = document.getElementById('add-todo');
-  if (addTodoSection) {
-    addTodoSection.style.display = currentTab === 'active' ? '' : 'none';
-  }
-}
 
-function renderStats(list) {
-  let stats = document.getElementById('todo-stats');
-  if (!stats) {
-    stats = document.createElement('div');
-    stats.id = 'todo-stats';
-    stats.style.margin = '0 0 12px 0';
-    stats.style.fontSize = '0.98em';
-    stats.style.color = '#888';
-    document.getElementById('todo-list').parentNode.insertBefore(stats, document.getElementById('todo-list'));
-  }
-  const total = list.length;
-  let completed = 0, active = 0;
-  function countTodos(arr) {
-    for (const t of arr) {
-      if (t.completedAt) completed++;
-      else active++;
-      if (t.children) countTodos(t.children);
-    }
-  }
-  countTodos(list);
-  stats.innerHTML = `父任务总数: <b>${total}</b> ｜ 进行中: <b>${active}</b> ｜ 已完成: <b>${completed}</b>`;
-}
+  visible.forEach(todo => list.appendChild(renderTodoItem(todo, 1)));
+  if (!visible.length) list.appendChild(renderEmptyState());
 
-function filterTodosByTab(todos, tab) {
-  return todos.filter(todo =>
-    tab === 'active' ? !todo.completedAt : !!todo.completedAt
-  );
-}
+  const counts = countByStatus(todos);
+  document.getElementById('active-count').textContent = counts.active;
+  document.getElementById('completed-count').textContent = counts.completed;
 
-function renderTodoItem(todo, level = 1, parent = null) {
-  // 检测是否为手机端
-  const isMobile = window.innerWidth <= 768;
-  
-  const item = document.createElement('div');
-  item.className = 'todo-item' + (todo.completedAt ? ' completed' : '');
-  item.dataset.priority = todo.priority;
-  item.dataset.level = level;
-
-  // 主内容容器
-  const mainContent = document.createElement('div');
-  mainContent.className = 'todo-main';
-  mainContent.style.display = 'flex';
-  mainContent.style.flexDirection = 'row';
-  mainContent.style.justifyContent = 'space-between';
-  mainContent.style.alignItems = 'flex-start';
-  mainContent.style.padding = '10px 8px';
-
-  // 折叠按钮
-  const collapseBtn = document.createElement('span');
-  collapseBtn.className = 'collapse-btn';
-  collapseBtn.style.cursor = 'pointer';
-  collapseBtn.style.marginRight = '8px';
-  if (todo.children && todo.children.length > 0) {
-    collapseBtn.textContent = collapseState[todo.id] ? '▶' : '▼';
-    collapseBtn.onclick = () => {
-      collapseState[todo.id] = !collapseState[todo.id];
-      saveCollapseState();
-      render();
-    };
+  const totalVisible = countTodos(visible);
+  const stats = document.getElementById('todo-stats');
+  if (searchQuery || priorityFilter !== 'all') {
+    stats.textContent = `找到 ${totalVisible} 个匹配任务`;
   } else {
-    collapseBtn.textContent = '';
+    stats.textContent = currentTab === 'active'
+      ? `${counts.active} 个任务待推进，点击任务标题查看完整信息`
+      : `${counts.completed} 个任务已完成`;
   }
-  // 难度图标
-  const priorityIcon = document.createElement('span');
-  priorityIcon.style.marginRight = '6px';
-  if (todo.priority === 'high') priorityIcon.textContent = '🔥';
-  else if (todo.priority === 'low') priorityIcon.textContent = '↓';
-  else priorityIcon.textContent = '●';
-  priorityIcon.title = priorityText(todo.priority);
 
-  // 左侧信息区
-  const infoDiv = document.createElement('div');
-  infoDiv.style.flex = '1';
-  infoDiv.style.minWidth = '0';
-  infoDiv.style.display = 'flex';
-  infoDiv.style.flexDirection = 'column';
+  renderConnectionState();
+}
 
-  // 第一行：标题和描述
-  const titleRow = document.createElement('div');
-  titleRow.style.display = 'flex';
-  titleRow.style.alignItems = 'center';
-  titleRow.style.flexWrap = 'wrap';
-  titleRow.appendChild(collapseBtn);
-  titleRow.appendChild(priorityIcon);
+function renderConnectionState(stateOverride, textOverride) {
+  const label = document.getElementById('repo-label');
+  const indicator = document.getElementById('sync-indicator');
+  if (!label || !indicator) return;
+
+  const configured = Boolean(config.owner && config.repo);
+  label.textContent = configured ? `${config.owner}/${config.repo} · todo.json` : '尚未连接 GitHub 仓库';
+
+  let state = stateOverride || (dirty ? 'dirty' : configured ? 'synced' : 'local');
+  let text = textOverride || (dirty ? '有未同步更改' : configured ? '本地已保存' : '仅本地');
+  indicator.dataset.state = state;
+  indicator.textContent = text;
+
+  document.getElementById('pull-btn').disabled = !configured;
+}
+
+function matchesTodoTree(todo) {
+  const ownText = `${todo.title} ${todo.desc || ''}`.toLowerCase();
+  const matchesSearch = !searchQuery || ownText.includes(searchQuery);
+  const matchesPriority = priorityFilter === 'all' || todo.priority === priorityFilter;
+  if (matchesSearch && matchesPriority) return true;
+  return (todo.children || []).some(matchesTodoTree);
+}
+
+function countTodos(list) {
+  return list.reduce((sum, todo) => sum + 1 + countTodos(todo.children || []), 0);
+}
+
+function countByStatus(list) {
+  const result = { active: 0, completed: 0 };
+  function walk(items) {
+    items.forEach(todo => {
+      result[todo.completedAt ? 'completed' : 'active'] += 1;
+      walk(todo.children || []);
+    });
+  }
+  walk(list);
+  return result;
+}
+
+function renderTodoItem(todo, level) {
+  const item = document.createElement('article');
+  item.className = `todo-item${todo.completedAt ? ' completed' : ''}`;
+  item.dataset.priority = todo.priority;
+  item.dataset.level = String(level);
+
+  const row = document.createElement('div');
+  row.className = 'todo-row';
+
+  const collapseButton = document.createElement('button');
+  collapseButton.type = 'button';
+  collapseButton.className = 'collapse-button';
+  const hasChildren = Boolean(todo.children && todo.children.length);
+  const isCollapsed = collapsedIds.has(todo.id);
+  collapseButton.textContent = hasChildren ? (isCollapsed ? '›' : '⌄') : '';
+  collapseButton.disabled = !hasChildren;
+  if (hasChildren) {
+    collapseButton.setAttribute('aria-label', `${isCollapsed ? '展开' : '收起'} ${todo.title} 的子任务`);
+    collapseButton.setAttribute('aria-expanded', String(!isCollapsed));
+  } else {
+    collapseButton.setAttribute('aria-hidden', 'true');
+  }
+  collapseButton.addEventListener('click', () => {
+    isCollapsed ? collapsedIds.delete(todo.id) : collapsedIds.add(todo.id);
+    saveCollapseState();
+    render();
+  });
+
+  const summary = document.createElement('button');
+  summary.type = 'button';
+  summary.className = 'todo-summary';
+  summary.setAttribute('aria-label', `查看任务详情：${todo.title}`);
+  summary.addEventListener('click', () => openDetail(todo.id));
+
+  const titleLine = document.createElement('div');
+  titleLine.className = 'todo-title-line';
   const title = document.createElement('span');
   title.className = 'todo-title';
-  title.style.marginRight = '10px';
   title.textContent = todo.title;
-  titleRow.appendChild(title);
-  
-  // 如果有描述，在手机端分2行显示，桌面端在同一行显示
-  if (todo.desc && todo.desc.trim()) {
-    const descSpan = document.createElement('span');
-    descSpan.className = 'todo-desc';
-    if (isMobile) {
-      // 手机端：描述单独一行
-      descSpan.textContent = todo.desc;
-      infoDiv.appendChild(titleRow);
-      infoDiv.appendChild(descSpan);
-    } else {
-      // 桌面端：描述在同一行
-      descSpan.textContent = ` - ${todo.desc}`;
-      titleRow.appendChild(descSpan);
-      infoDiv.appendChild(titleRow);
-    }
-  } else {
-    infoDiv.appendChild(titleRow);
+  const priority = document.createElement('span');
+  priority.className = 'priority-label';
+  priority.textContent = priorityText(todo.priority);
+  titleLine.append(title, priority);
+  summary.appendChild(titleLine);
+
+  if (todo.desc) {
+    const preview = document.createElement('p');
+    preview.className = 'todo-preview';
+    preview.textContent = todo.desc;
+    summary.appendChild(preview);
   }
 
-  // 右侧时间信息
-  const timeDiv = document.createElement('div');
-  timeDiv.className = 'todo-time-info';
-  timeDiv.style.display = 'flex';
-  timeDiv.style.flexDirection = 'column';
-  timeDiv.style.alignItems = 'flex-end';
-  timeDiv.style.justifyContent = 'flex-start';
-  timeDiv.style.marginLeft = 'auto';
-  const createdSpan = document.createElement('span');
-  createdSpan.className = 'created-time';
-  createdSpan.textContent = `创建: ${formatDate(todo.createdAt)}`;
-  const durationSpan = document.createElement('span');
-  durationSpan.className = 'duration-time';
-  durationSpan.textContent = todo.completedAt
-    ? `总用时: ${formatDuration(todo.completedAt - todo.createdAt)}`
-    : `已持续: ${formatDuration(Date.now() - todo.createdAt)}`;
-  timeDiv.appendChild(createdSpan);
-  timeDiv.appendChild(durationSpan);
+  const meta = document.createElement('div');
+  meta.className = 'todo-meta';
+  const childText = hasChildren ? ` · ${todo.children.length} 个子任务` : '';
+  meta.textContent = todo.completedAt
+    ? `完成于 ${formatRelativeDate(todo.completedAt)}${childText}`
+    : `持续 ${formatDuration(Date.now() - todo.createdAt)}${childText}`;
+  summary.appendChild(meta);
 
-  mainContent.appendChild(infoDiv);
-  
-  // 在手机端，时间信息和操作按钮都放在TODO内容下方
-  if (!isMobile) {
-    // 桌面端：时间信息在右侧
-    mainContent.appendChild(timeDiv);
-  }
-  
-  // 操作按钮
   const actions = document.createElement('div');
   actions.className = 'todo-actions';
-  if (isMobile) {
-    // 手机端：横排显示
-    actions.style.display = 'flex';
-    actions.style.flexDirection = 'row';
-    actions.style.gap = '8px';
-    actions.style.marginLeft = '0';
-  } else {
-    // 桌面端：竖排显示
-    actions.style.display = 'flex';
-    actions.style.flexDirection = 'column';
-    actions.style.gap = '4px';
-    actions.style.marginLeft = '8px';
+  const primaryAction = makeActionButton(todo.completedAt ? '恢复' : '完成', 'primary', () => toggleTodoComplete(todo.id));
+  const detailAction = makeActionButton('详情', '', () => openDetail(todo.id));
+  actions.append(primaryAction, detailAction);
+  if (level < 3 && !todo.completedAt) {
+    actions.appendChild(makeActionButton('子任务', '', () => {
+      childComposerFor = childComposerFor === todo.id ? null : todo.id;
+      render();
+      requestAnimationFrame(() => document.querySelector(`[data-child-form="${CSS.escape(todo.id)}"] input`)?.focus());
+    }));
   }
 
-  if (isMobile) {
-    // 手机端：所有按钮横排
-    if (!todo.completedAt) {
-      const completeBtn = document.createElement('button');
-      completeBtn.title = '完成';
-      completeBtn.innerHTML = '✅';
-      completeBtn.onclick = () => completeTodo(todo.id);
-      actions.appendChild(completeBtn);
-    } else {
-      const restoreBtn = document.createElement('button');
-      restoreBtn.title = '恢复';
-      restoreBtn.innerHTML = '↩️';
-      restoreBtn.onclick = () => restoreTodo(todo.id);
-      actions.appendChild(restoreBtn);
-    }
-    
-    const addChildBtn = document.createElement('button');
-    addChildBtn.title = '添加子任务';
-    addChildBtn.innerHTML = '➕';
-    addChildBtn.onclick = () => showAddChildForm(todo, item, level);
-    if (level < 3 && !todo.completedAt) actions.appendChild(addChildBtn);
-    
-    const editBtn = document.createElement('button');
-    editBtn.title = '编辑';
-    editBtn.innerHTML = '✏️';
-    editBtn.onclick = () => showEditForm(todo, item);
-    if (!todo.completedAt) actions.appendChild(editBtn);
-    
-    const delBtn = document.createElement('button');
-    delBtn.title = '删除';
-    delBtn.innerHTML = '🗑️';
-    delBtn.onclick = () => { if (confirm('确认删除此任务吗？')) deleteTodo(todo.id); };
-    actions.appendChild(delBtn);
-  } else {
-    // 桌面端：按钮分两行
-    const rowA = document.createElement('div');
-    rowA.style.display = 'flex';
-    rowA.style.gap = '4px';
-    if (!todo.completedAt) {
-      const completeBtn = document.createElement('button');
-      completeBtn.title = '完成';
-      completeBtn.innerHTML = '✅';
-      completeBtn.onclick = () => completeTodo(todo.id);
-      rowA.appendChild(completeBtn);
-    } else {
-      const restoreBtn = document.createElement('button');
-      restoreBtn.title = '恢复';
-      restoreBtn.innerHTML = '↩️';
-      restoreBtn.onclick = () => restoreTodo(todo.id);
-      rowA.appendChild(restoreBtn);
-    }
-    const addChildBtn = document.createElement('button');
-    addChildBtn.title = '添加子任务';
-    addChildBtn.innerHTML = '➕';
-    addChildBtn.onclick = () => showAddChildForm(todo, item, level);
-    if (level < 3 && !todo.completedAt) rowA.appendChild(addChildBtn);
+  row.append(collapseButton, summary, actions);
+  item.appendChild(row);
 
-    const rowB = document.createElement('div');
-    rowB.style.display = 'flex';
-    rowB.style.gap = '4px';
-    const editBtn = document.createElement('button');
-    editBtn.title = '编辑';
-    editBtn.innerHTML = '✏️';
-    editBtn.onclick = () => showEditForm(todo, item);
-    if (!todo.completedAt) rowB.appendChild(editBtn);
-    const delBtn = document.createElement('button');
-    delBtn.title = '删除';
-    delBtn.innerHTML = '🗑️';
-    delBtn.onclick = () => { if (confirm('确认删除此任务吗？')) deleteTodo(todo.id); };
-    rowB.appendChild(delBtn);
+  if (childComposerFor === todo.id) item.appendChild(renderChildForm(todo, level));
 
-    actions.appendChild(rowA);
-    actions.appendChild(rowB);
-  }
-  
-  if (!isMobile) {
-    // 桌面端：操作按钮在右侧
-    mainContent.appendChild(actions);
+  if (hasChildren && !isCollapsed) {
+    const children = document.createElement('div');
+    children.className = 'todo-children';
+    todo.children.filter(child => !searchQuery && priorityFilter === 'all' ? true : matchesTodoTree(child))
+      .forEach(child => children.appendChild(renderTodoItem(child, level + 1)));
+    item.appendChild(children);
   }
 
-  item.appendChild(mainContent);
-  
-  // 手机端：时间信息和操作按钮分两行显示
-  if (isMobile) {
-    // 时间信息单独一行
-    const timeRow = document.createElement('div');
-    timeRow.style.display = 'flex';
-    timeRow.style.justifyContent = 'flex-end';
-    timeRow.style.marginTop = '8px';
-    timeRow.style.paddingTop = '8px';
-    timeRow.style.borderTop = '1px solid #e3eaf1';
-    timeRow.appendChild(timeDiv);
-    item.appendChild(timeRow);
-    
-    // 操作按钮单独一行，横排居中
-    const actionsRow = document.createElement('div');
-    actionsRow.style.display = 'flex';
-    actionsRow.style.justifyContent = 'center';
-    actionsRow.style.marginTop = '8px';
-    actionsRow.appendChild(actions);
-    item.appendChild(actionsRow);
-  }
-
-  // 创建子任务容器
-  const childrenContainer = document.createElement('div');
-  childrenContainer.className = 'todo-children-container';
-  // 子任务
-  if (todo.children && todo.children.length > 0 && !collapseState[todo.id]) {
-    const childrenDiv = document.createElement('div');
-    childrenDiv.className = 'todo-children';
-    todo.children.forEach(child => {
-      childrenDiv.appendChild(renderTodoItem(child, level + 1, todo));
-    });
-    childrenContainer.appendChild(childrenDiv);
-  }
-  // 添加子任务表单区域
-  if (todo._showAddChildForm) {
-    const formDiv = document.createElement('div');
-    formDiv.className = 'todo-form-container';
-    formDiv.appendChild(renderAddChildForm(todo, level));
-    childrenContainer.appendChild(formDiv);
-  }
-  // 编辑表单区域
-  if (todo._showEditForm) {
-    const formDiv = document.createElement('div');
-    formDiv.className = 'todo-form-container';
-    formDiv.appendChild(renderEditForm(todo));
-    childrenContainer.appendChild(formDiv);
-  }
-  // 如果有子内容，添加到主容器
-  if (childrenContainer.children.length > 0) {
-    item.appendChild(childrenContainer);
-  }
   return item;
 }
 
-function priorityText(p) {
-  return p === 'high' ? '高' : p === 'low' ? '低' : '中';
+function makeActionButton(label, extraClass, action) {
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.className = `todo-action ${extraClass}`.trim();
+  button.textContent = label;
+  button.addEventListener('click', action);
+  return button;
 }
 
-function formatDate(ts) {
-  const d = new Date(ts);
-  return d.getFullYear() + '-' + (d.getMonth()+1).toString().padStart(2,'0') + '-' + d.getDate().toString().padStart(2,'0') + ' ' + d.getHours().toString().padStart(2,'0') + ':' + d.getMinutes().toString().padStart(2,'0');
-}
+function renderChildForm(parentTodo, parentLevel) {
+  const form = document.createElement('form');
+  form.className = 'inline-form';
+  form.dataset.childForm = parentTodo.id;
 
-function formatDuration(ms) {
-  if (ms < 60000) return Math.floor(ms/1000) + '秒';
-  if (ms < 3600000) return Math.floor(ms/60000) + '分钟';
-  if (ms < 86400000) return Math.floor(ms/3600000) + '小时';
-  return Math.floor(ms/86400000) + '天';
-}
+  const title = document.createElement('input');
+  title.name = 'title';
+  title.placeholder = '子任务标题';
+  title.required = true;
+  title.maxLength = 120;
 
-function completeTodo(id) {
-  findAndUpdateTodo(todos, id, todo => {
-    todo.completedAt = Date.now();
+  const priority = createPrioritySelect('medium');
+  const note = document.createElement('input');
+  note.className = 'inline-note';
+  note.name = 'desc';
+  note.placeholder = '备注（可选）';
+  note.maxLength = 300;
+
+  const submit = document.createElement('button');
+  submit.type = 'submit';
+  submit.className = 'button button-primary';
+  submit.textContent = '添加';
+
+  const cancel = document.createElement('button');
+  cancel.type = 'button';
+  cancel.className = 'button button-quiet';
+  cancel.textContent = '取消';
+  cancel.addEventListener('click', () => {
+    childComposerFor = null;
+    render();
   });
-  saveTodos();
-  render();
-}
 
-function restoreTodo(id) {
-  findAndUpdateTodo(todos, id, todo => {
-    todo.completedAt = null;
+  form.append(title, priority, note, submit, cancel);
+  form.addEventListener('submit', event => {
+    event.preventDefault();
+    const childTitle = title.value.trim();
+    if (!childTitle) return title.focus();
+    parentTodo.children.push(createTodo(childTitle, note.value.trim(), priority.value, parentLevel + 1));
+    childComposerFor = null;
+    persistTodos();
+    render();
+    showToast('子任务已添加');
   });
-  saveTodos();
-  render();
+  return form;
 }
 
-function deleteTodo(id) {
-  deleteTodoById(todos, id);
-  saveTodos();
-  render();
-}
+function renderEmptyState() {
+  const wrapper = document.createElement('div');
+  wrapper.className = 'empty-state';
+  const content = document.createElement('div');
+  const title = document.createElement('h3');
+  const body = document.createElement('p');
 
-function addChildTodo(){} // 占位
-function editTodo(){} // 占位
-
-function findAndUpdateTodo(list, id, fn) {
-  for (let todo of list) {
-    if (todo.id === id) {
-      fn(todo);
-      return true;
-    }
-    if (todo.children && todo.children.length > 0) {
-      if (findAndUpdateTodo(todo.children, id, fn)) return true;
-    }
+  if (searchQuery || priorityFilter !== 'all') {
+    title.textContent = '没有匹配的任务';
+    body.textContent = '换一个关键词或优先级试试。';
+  } else if (currentTab === 'active') {
+    title.textContent = '当前没有待办';
+    body.textContent = '在上方输入一个明确、可执行的任务，按 Enter 添加。';
+  } else {
+    title.textContent = '还没有已完成任务';
+    body.textContent = '完成的任务会保留在这里，随时可以恢复。';
   }
-  return false;
+  content.append(title, body);
+  wrapper.appendChild(content);
+  return wrapper;
 }
 
-function deleteTodoById(list, id) {
-  for (let i = 0; i < list.length; i++) {
-    if (list[i].id === id) {
-      list.splice(i, 1);
-      return true;
-    }
-    if (list[i].children && list[i].children.length > 0) {
-      if (deleteTodoById(list[i].children, id)) return true;
-    }
-  }
-  return false;
+function createTodo(title, desc, priority, level = 1) {
+  return {
+    id: genId(),
+    title,
+    desc,
+    priority,
+    createdAt: Date.now(),
+    completedAt: null,
+    children: [],
+    level
+  };
 }
 
 function genId() {
-  return 't' + Math.random().toString(36).slice(2, 10) + Date.now();
+  if (crypto.randomUUID) return `t${crypto.randomUUID()}`;
+  return `t${Math.random().toString(36).slice(2)}${Date.now()}`;
 }
 
-// 新增 todo
-function setupAddTodo() {
-  document.getElementById('add-todo-btn').onclick = () => {
-    const title = document.getElementById('new-todo-title').value.trim();
-    const desc = document.getElementById('new-todo-desc').value.trim();
-    const priority = document.getElementById('new-todo-priority').value;
-    if (!title) return alert('请输入任务标题');
-    const todo = {
-      id: genId(),
-      title,
-      desc,
-      priority,
-      createdAt: Date.now(),
-      completedAt: null,
-      children: [],
-      level: 1
-    };
-    todos.push(todo);
-    saveTodos();
-    render();
-    document.getElementById('new-todo-title').value = '';
-    document.getElementById('new-todo-desc').value = '';
-    document.getElementById('new-todo-priority').value = 'medium';
-  };
+function priorityText(priority) {
+  return priority === 'high' ? '优先' : priority === 'low' ? '稍后' : '普通';
 }
 
-// 页签切换
-function setupTabs() {
-  document.getElementById('tab-active').onclick = () => {
-    currentTab = 'active';
-    document.getElementById('tab-active').classList.add('active');
-    document.getElementById('tab-completed').classList.remove('active');
-    render();
-  };
-  document.getElementById('tab-completed').onclick = () => {
-    currentTab = 'completed';
-    document.getElementById('tab-active').classList.remove('active');
-    document.getElementById('tab-completed').classList.add('active');
-    render();
-  };
+function formatDate(timestamp) {
+  return new Intl.DateTimeFormat('zh-CN', {
+    year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit'
+  }).format(new Date(timestamp));
 }
 
-// GitHub 配置
-const GITHUB_CONFIG = {
-  // 请替换为你的 GitHub 用户名和仓库名
-  owner: 'SudieSzoka', // 替换为你的 GitHub 用户名
-  repo: 'MyTodoList',     // 替换为你的仓库名
-  // Token 现在通过用户界面输入，不再硬编码
-  token: '' // 这个值会被用户输入的token替代
-};
-
-// 同步到 GitHub
-async function syncToGitHub() {
-  const syncBtn = document.getElementById('sync-btn');
-  const syncStatus = document.getElementById('sync-status');
-  
-  try {
-    syncBtn.disabled = true;
-    syncBtn.textContent = '同步中...';
-    syncStatus.textContent = '正在同步数据到 GitHub...';
-    syncStatus.style.color = '#007bff';
-    
-    // 保存到 localStorage
-    saveTodos();
-    
-    // 获取用户输入的token
-    const userToken = document.getElementById('github-token').value.trim();
-    if (!userToken || userToken === 'ghp_xxx') {
-      throw new Error('请输入有效的 GitHub Token');
-    }
-    
-    // 创建临时的配置对象，使用用户输入的token
-    const tempConfig = {
-      ...GITHUB_CONFIG,
-      token: userToken
-    };
-    
-    // 检查配置
-    if (tempConfig.owner === 'your-username') {
-      throw new Error('请先配置 GitHub 仓库信息');
-    }
-    
-    const dataStr = JSON.stringify(todos, null, 2);
-    
-    // 方法1：直接更新 todo.json 文件
-    try {
-      await updateTodoFile(dataStr, tempConfig);
-      syncStatus.textContent = '同步成功！数据已更新到 GitHub';
-      syncStatus.style.color = '#28a745';
-      return;
-    } catch (error) {
-      console.warn('直接更新失败，尝试触发 Action:', error);
-    }
-    
-    // 方法2：触发 GitHub Action
-    try {
-      await triggerGitHubAction(dataStr, tempConfig);
-      syncStatus.textContent = '同步成功！GitHub Action 已触发';
-      syncStatus.style.color = '#28a745';
-      return;
-    } catch (error) {
-      console.warn('触发 Action 失败:', error);
-    }
-    
-    // 方法3：降级到手动同步
-    showManualSyncDialog(dataStr, syncStatus);
-    
-  } catch (error) {
-    console.error('同步失败:', error);
-    syncStatus.textContent = '同步失败: ' + error.message;
-    syncStatus.style.color = '#dc3545';
-  } finally {
-    syncBtn.disabled = false;
-    syncBtn.textContent = '同步到 GitHub';
-    
-    // 5秒后清除状态信息
-    setTimeout(() => {
-      syncStatus.textContent = '';
-    }, 5000);
+function formatRelativeDate(timestamp) {
+  const date = new Date(timestamp);
+  const today = new Date();
+  if (date.toDateString() === today.toDateString()) {
+    return new Intl.DateTimeFormat('zh-CN', { hour: '2-digit', minute: '2-digit' }).format(date);
   }
+  return new Intl.DateTimeFormat('zh-CN', { month: 'numeric', day: 'numeric' }).format(date);
 }
 
-// 直接更新 todo.json 文件
-async function updateTodoFile(content, config = GITHUB_CONFIG) {
-  const url = `https://api.github.com/repos/${config.owner}/${config.repo}/contents/todo.json`;
-  
-  // 首先获取文件的 SHA
-  const getResponse = await fetch(url, {
-    headers: {
-      'Authorization': `token ${config.token}`,
-      'Accept': 'application/vnd.github.v3+json'
-    }
+function formatDuration(milliseconds) {
+  const value = Math.max(0, milliseconds);
+  if (value < 60000) return '不到 1 分钟';
+  if (value < 3600000) return `${Math.floor(value / 60000)} 分钟`;
+  if (value < 86400000) return `${Math.floor(value / 3600000)} 小时`;
+  return `${Math.floor(value / 86400000)} 天`;
+}
+
+function findTodo(id, list = todos) {
+  for (const todo of list) {
+    if (todo.id === id) return todo;
+    const child = findTodo(id, todo.children || []);
+    if (child) return child;
+  }
+  return null;
+}
+
+function removeTodoById(id, list = todos) {
+  const index = list.findIndex(todo => todo.id === id);
+  if (index >= 0) {
+    list.splice(index, 1);
+    return true;
+  }
+  return list.some(todo => removeTodoById(id, todo.children || []));
+}
+
+function snapshotTodos() {
+  return JSON.stringify(cleanTodos());
+}
+
+function restoreSnapshot(snapshot) {
+  todos = normalizeTodos(JSON.parse(snapshot));
+  persistTodos();
+  render();
+}
+
+function toggleTodoComplete(id) {
+  const todo = findTodo(id);
+  if (!todo) return;
+  const before = snapshotTodos();
+  const wasCompleted = Boolean(todo.completedAt);
+  todo.completedAt = wasCompleted ? null : Date.now();
+  persistTodos();
+  render();
+  showToast(wasCompleted ? '任务已恢复' : '任务已完成', '撤销', () => restoreSnapshot(before));
+}
+
+function deleteTodo(id) {
+  const todo = findTodo(id);
+  if (!todo) return;
+  const before = snapshotTodos();
+  removeTodoById(id);
+  persistTodos();
+  render();
+  showToast(`已删除“${todo.title}”`, '撤销', () => restoreSnapshot(before));
+}
+
+function openDetail(id, editMode = false) {
+  const todo = findTodo(id);
+  if (!todo) return;
+  const dialog = document.getElementById('detail-dialog');
+  const content = document.getElementById('detail-content');
+  content.replaceChildren();
+
+  if (editMode) {
+    renderDetailEditor(todo, content, dialog);
+  } else {
+    renderDetailView(todo, content, dialog);
+  }
+
+  if (!dialog.open) dialog.showModal();
+}
+
+function renderDetailView(todo, content, dialog) {
+  const header = document.createElement('div');
+  header.className = 'dialog-header';
+  const headingWrap = document.createElement('div');
+  const kicker = document.createElement('p');
+  kicker.className = 'dialog-kicker';
+  kicker.textContent = priorityText(todo.priority);
+  const heading = document.createElement('h2');
+  heading.textContent = todo.title;
+  headingWrap.append(kicker, heading);
+  const close = makeDialogCloseButton(dialog);
+  header.append(headingWrap, close);
+
+  const description = document.createElement('p');
+  description.className = 'detail-description';
+  description.textContent = todo.desc || '暂无备注';
+
+  const meta = document.createElement('div');
+  meta.className = 'detail-meta-grid';
+  meta.append(
+    makeMetaItem('创建时间', formatDate(todo.createdAt)),
+    makeMetaItem(todo.completedAt ? '总用时' : '已持续', formatDuration((todo.completedAt || Date.now()) - todo.createdAt)),
+    makeMetaItem('子任务', `${todo.children.length} 个`)
+  );
+
+  const actions = document.createElement('div');
+  actions.className = 'dialog-actions';
+  const deleteButton = document.createElement('button');
+  deleteButton.type = 'button';
+  deleteButton.className = 'button button-danger-quiet';
+  deleteButton.textContent = '删除任务';
+  deleteButton.addEventListener('click', () => {
+    dialog.close();
+    deleteTodo(todo.id);
   });
-  
-  if (!getResponse.ok) {
-    throw new Error('无法获取文件信息');
-  }
-  
-  const fileInfo = await getResponse.json();
-  
-  // 更新文件
-  const updateResponse = await fetch(url, {
-    method: 'PUT',
-    headers: {
-      'Authorization': `token ${config.token}`,
-      'Content-Type': 'application/json',
-      'Accept': 'application/vnd.github.v3+json'
-    },
-    body: JSON.stringify({
-      message: 'Auto-sync todo data from web app',
-      content: btoa(unescape(encodeURIComponent(content))), // Base64 编码
-      sha: fileInfo.sha
-    })
+
+  const right = document.createElement('div');
+  right.className = 'dialog-actions-right';
+  const edit = document.createElement('button');
+  edit.type = 'button';
+  edit.className = 'button button-quiet';
+  edit.textContent = '编辑';
+  edit.addEventListener('click', () => openDetail(todo.id, true));
+  const complete = document.createElement('button');
+  complete.type = 'button';
+  complete.className = 'button button-primary';
+  complete.textContent = todo.completedAt ? '恢复任务' : '标记完成';
+  complete.addEventListener('click', () => {
+    dialog.close();
+    toggleTodoComplete(todo.id);
   });
-  
-  if (!updateResponse.ok) {
-    const error = await updateResponse.json();
-    throw new Error(`更新失败: ${error.message}`);
-  }
-  
-  return await updateResponse.json();
+  right.append(edit, complete);
+  actions.append(deleteButton, right);
+  content.append(header, description, meta, actions);
 }
 
-// 触发 GitHub Action
-async function triggerGitHubAction(content, config = GITHUB_CONFIG) {
-  const url = `https://api.github.com/repos/${config.owner}/${config.repo}/dispatches`;
-  
-  const response = await fetch(url, {
-    method: 'POST',
-    headers: {
-      'Authorization': `token ${config.token}`,
-      'Content-Type': 'application/json',
-      'Accept': 'application/vnd.github.v3+json'
-    },
-    body: JSON.stringify({
-      event_type: 'sync-todo',
-      client_payload: {
-        todo_data: content
-      }
-    })
+function renderDetailEditor(todo, content, dialog) {
+  const header = document.createElement('div');
+  header.className = 'dialog-header';
+  const headingWrap = document.createElement('div');
+  const kicker = document.createElement('p');
+  kicker.className = 'dialog-kicker';
+  kicker.textContent = '编辑任务';
+  const heading = document.createElement('h2');
+  heading.textContent = todo.title;
+  headingWrap.append(kicker, heading);
+  header.append(headingWrap, makeDialogCloseButton(dialog));
+
+  const form = document.createElement('form');
+  form.className = 'detail-edit-form';
+  const titleField = makeField('任务标题', 'text', todo.title);
+  titleField.input.maxLength = 120;
+  titleField.input.required = true;
+  const noteField = makeField('备注', 'textarea', todo.desc || '');
+  noteField.input.maxLength = 300;
+  const priorityField = document.createElement('div');
+  priorityField.className = 'field';
+  const priorityLabel = document.createElement('label');
+  priorityLabel.textContent = '优先级';
+  const prioritySelect = createPrioritySelect(todo.priority);
+  priorityLabel.htmlFor = prioritySelect.id;
+  priorityField.append(priorityLabel, prioritySelect);
+
+  const actions = document.createElement('div');
+  actions.className = 'dialog-actions';
+  const spacer = document.createElement('span');
+  const right = document.createElement('div');
+  right.className = 'dialog-actions-right';
+  const cancel = document.createElement('button');
+  cancel.type = 'button';
+  cancel.className = 'button button-quiet';
+  cancel.textContent = '取消';
+  cancel.addEventListener('click', () => openDetail(todo.id));
+  const save = document.createElement('button');
+  save.type = 'submit';
+  save.className = 'button button-primary';
+  save.textContent = '保存修改';
+  right.append(cancel, save);
+  actions.append(spacer, right);
+
+  form.append(titleField.wrapper, noteField.wrapper, priorityField, actions);
+  form.addEventListener('submit', event => {
+    event.preventDefault();
+    const nextTitle = titleField.input.value.trim();
+    if (!nextTitle) return titleField.input.focus();
+    todo.title = nextTitle;
+    todo.desc = noteField.input.value.trim();
+    todo.priority = prioritySelect.value;
+    persistTodos();
+    render();
+    openDetail(todo.id);
+    showToast('任务已更新');
   });
-  
-  if (!response.ok) {
-    const error = await response.json();
-    throw new Error(`触发 Action 失败: ${error.message}`);
-  }
-  
-  return response;
+  content.append(header, form);
+  requestAnimationFrame(() => titleField.input.focus());
 }
 
-// 显示手动同步对话框
-function showManualSyncDialog(dataStr, syncStatus) {
-  const blob = new Blob([dataStr], { type: 'application/json' });
-  const url = URL.createObjectURL(blob);
-  
-  const downloadLink = document.createElement('a');
-  downloadLink.href = url;
-  downloadLink.download = 'todo.json';
-  downloadLink.style.display = 'none';
-  document.body.appendChild(downloadLink);
-  
-  const modal = document.createElement('div');
-  modal.style.cssText = `
-    position: fixed;
-    top: 0;
-    left: 0;
-    width: 100%;
-    height: 100%;
-    background: rgba(0,0,0,0.8);
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    z-index: 1000;
-  `;
-  
-  const content = document.createElement('div');
-  content.style.cssText = `
-    background: white;
-    padding: 20px;
-    border-radius: 8px;
-    max-width: 90%;
-    max-height: 90%;
-    overflow: auto;
-  `;
-  
-  content.innerHTML = `
-    <h3>自动同步失败，请手动同步</h3>
-    <p>请选择以下任一方式同步数据：</p>
-    <div style="margin: 15px 0;">
-      <button id="download-btn" style="
-        padding: 10px 20px;
-        background: #28a745;
-        color: white;
-        border: none;
-        border-radius: 4px;
-        cursor: pointer;
-        margin-right: 10px;
-      ">📥 下载 todo.json</button>
-      <button id="copy-btn" style="
-        padding: 10px 20px;
-        background: #007bff;
-        color: white;
-        border: none;
-        border-radius: 4px;
-        cursor: pointer;
-      ">📋 复制数据</button>
-    </div>
-    <div style="margin: 15px 0;">
-      <h4>同步步骤：</h4>
-      <ol>
-        <li>下载或复制数据</li>
-        <li>打开 GitHub 仓库</li>
-        <li>编辑 todo.json 文件</li>
-        <li>粘贴数据并保存</li>
-        <li>GitHub Action 会自动触发同步</li>
-      </ol>
-    </div>
-    <p><strong>数据预览：</strong></p>
-  `;
-  
-  const textArea = document.createElement('textarea');
-  textArea.value = dataStr;
-  textArea.style.cssText = `
-    width: 100%;
-    height: 200px;
-    font-family: monospace;
-    font-size: 12px;
-    border: 1px solid #ccc;
-    border-radius: 4px;
-    padding: 8px;
-    margin: 10px 0;
-  `;
-  textArea.readOnly = true;
-  
-  const closeBtn = document.createElement('button');
-  closeBtn.textContent = '关闭';
-  closeBtn.onclick = () => {
-    document.body.removeChild(modal);
-    URL.revokeObjectURL(url);
-  };
-  closeBtn.style.cssText = `
-    margin-top: 10px;
-    padding: 8px 16px;
-    background: #6c757d;
-    color: white;
-    border: none;
-    border-radius: 4px;
-    cursor: pointer;
-  `;
-  
-  content.appendChild(textArea);
-  content.appendChild(closeBtn);
-  modal.appendChild(content);
-  document.body.appendChild(modal);
-  
-  // 绑定按钮事件
-  document.getElementById('download-btn').onclick = () => {
-    downloadLink.click();
-    syncStatus.textContent = '文件已下载，请上传到 GitHub';
-    syncStatus.style.color = '#28a745';
-  };
-  
-  document.getElementById('copy-btn').onclick = async () => {
+function makeDialogCloseButton(dialog) {
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.className = 'icon-button';
+  button.textContent = '关闭';
+  button.addEventListener('click', () => dialog.close());
+  return button;
+}
+
+function makeMetaItem(label, value) {
+  const item = document.createElement('div');
+  item.className = 'detail-meta-item';
+  const labelElement = document.createElement('span');
+  labelElement.textContent = label;
+  const valueElement = document.createElement('strong');
+  valueElement.textContent = value;
+  item.append(labelElement, valueElement);
+  return item;
+}
+
+function makeField(labelText, type, value) {
+  const wrapper = document.createElement('div');
+  wrapper.className = 'field';
+  const id = `field-${Math.random().toString(36).slice(2)}`;
+  const label = document.createElement('label');
+  label.htmlFor = id;
+  label.textContent = labelText;
+  const input = type === 'textarea' ? document.createElement('textarea') : document.createElement('input');
+  input.id = id;
+  if (type !== 'textarea') input.type = type;
+  input.value = value;
+  wrapper.append(label, input);
+  return { wrapper, input };
+}
+
+function createPrioritySelect(selected) {
+  const select = document.createElement('select');
+  select.id = `priority-${Math.random().toString(36).slice(2)}`;
+  select.name = 'priority';
+  [['medium', '普通'], ['high', '优先'], ['low', '稍后']].forEach(([value, label]) => {
+    const option = document.createElement('option');
+    option.value = value;
+    option.textContent = label;
+    option.selected = value === selected;
+    select.appendChild(option);
+  });
+  return select;
+}
+
+function showToast(message, actionLabel, action) {
+  const toast = document.getElementById('toast');
+  const messageNode = document.getElementById('toast-message');
+  const actionButton = document.getElementById('toast-action');
+  clearTimeout(toastTimer);
+  messageNode.textContent = message;
+  actionButton.hidden = !action;
+  actionButton.textContent = actionLabel || '';
+  actionButton.onclick = action ? () => {
+    action();
+    toast.hidden = true;
+  } : null;
+  toast.hidden = false;
+  toastTimer = setTimeout(() => { toast.hidden = true; }, action ? 6000 : 3200);
+}
+
+function openSettings() {
+  const dialog = document.getElementById('settings-dialog');
+  document.getElementById('github-owner').value = config.owner;
+  document.getElementById('github-repo').value = config.repo;
+  document.getElementById('github-token').value = getToken();
+  document.getElementById('remember-token').checked = Boolean(localStorage.getItem(TOKEN_KEY));
+  document.getElementById('settings-error').hidden = true;
+  dialog.showModal();
+  requestAnimationFrame(() => document.getElementById('github-owner').focus());
+}
+
+function validateRepository(owner, repo) {
+  if (!owner || !repo) return '请填写 GitHub 用户名和仓库名';
+  if (/[/\\\s]/.test(owner) || /[/\\\s]/.test(repo)) return '用户名和仓库名不能包含空格或斜杠';
+  return '';
+}
+
+function switchWorkspace(nextConfig) {
+  const previousConfig = { ...config };
+  const previousWorkspace = workspaceId(previousConfig);
+  const migratingLocalData = previousWorkspace === 'local';
+  persistTodos(false);
+
+  config = nextConfig;
+  localStorage.setItem(CONFIG_KEY, JSON.stringify(config));
+  const nextWorkspace = workspaceId(config);
+  if (previousWorkspace === nextWorkspace) return;
+
+  const nextData = localStorage.getItem(storageKey(DATA_KEY_PREFIX));
+  if (nextData) {
     try {
-      await navigator.clipboard.writeText(dataStr);
-      syncStatus.textContent = '数据已复制到剪贴板';
-      syncStatus.style.color = '#28a745';
-    } catch (error) {
-      // 降级方案
-      textArea.select();
-      document.execCommand('copy');
-      syncStatus.textContent = '数据已复制到剪贴板';
-      syncStatus.style.color = '#28a745';
+      todos = normalizeTodos(JSON.parse(nextData));
+    } catch {
+      todos = [];
     }
-  };
-}
-
-// 初始化应用
-document.addEventListener('DOMContentLoaded', async () => {
-  await loadTodos();
+  } else if (migratingLocalData) {
+    persistTodos(false);
+    localStorage.setItem(storageKey(DIRTY_KEY_PREFIX), 'true');
+  } else {
+    todos = [];
+    persistTodos(false);
+  }
+  dirty = localStorage.getItem(storageKey(DIRTY_KEY_PREFIX)) === 'true';
   loadCollapseState();
-  setupAddTodo();
-  setupTabs();
-  setupGitHubToken();
-  render();
-  
-  // 设置同步按钮
-  document.getElementById('sync-btn').onclick = syncToGitHub;
-  
-  // 显示加载状态
-  const syncStatus = document.getElementById('sync-status');
-  syncStatus.textContent = '数据加载完成';
-  syncStatus.style.color = '#28a745';
-  setTimeout(() => {
-    syncStatus.textContent = '';
-  }, 2000);
-});
-
-// 设置 GitHub Token 相关功能
-function setupGitHubToken() {
-  const tokenInput = document.getElementById('github-token');
-  const clearBtn = document.getElementById('clear-token-btn');
-  
-  // 从 localStorage 加载保存的 token
-  const savedToken = localStorage.getItem('github_token');
-  if (savedToken && savedToken !== 'ghp_xxx') {
-    tokenInput.value = savedToken;
-  }
-  
-  // 当用户输入 token 时自动保存
-  tokenInput.addEventListener('input', () => {
-    const token = tokenInput.value.trim();
-    if (token && token !== 'ghp_xxx') {
-      localStorage.setItem('github_token', token);
-    } else {
-      localStorage.removeItem('github_token');
-    }
-  });
-  
-  // 清除按钮功能
-  clearBtn.addEventListener('click', () => {
-    tokenInput.value = 'ghp_xxx';
-    localStorage.removeItem('github_token');
-    tokenInput.focus();
-  });
-  
-  // 键盘快捷键：ESC 清除
-  tokenInput.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape') {
-      tokenInput.value = 'ghp_xxx';
-      localStorage.removeItem('github_token');
-    }
-  });
+  childComposerFor = null;
 }
 
-function showAddChildForm(todo, item, level) {
-  // 只允许一个表单
-  clearAllInlineForms();
-  todo._showAddChildForm = true;
-  render();
+function githubHeaders(includeJson = false) {
+  const headers = {
+    Accept: 'application/vnd.github+json',
+    'X-GitHub-Api-Version': '2022-11-28'
+  };
+  const token = getToken();
+  if (token) headers.Authorization = `Bearer ${token}`;
+  if (includeJson) headers['Content-Type'] = 'application/json';
+  return headers;
 }
-function showEditForm(todo, item) {
-  clearAllInlineForms();
-  todo._showEditForm = true;
-  render();
+
+function githubContentUrl() {
+  const owner = encodeURIComponent(config.owner);
+  const repo = encodeURIComponent(config.repo);
+  return `https://api.github.com/repos/${owner}/${repo}/contents/todo.json`;
 }
-function clearAllInlineForms(list = todos) {
-  for (let t of list) {
-    delete t._showAddChildForm;
-    delete t._showEditForm;
-    if (t.children && t.children.length > 0) clearAllInlineForms(t.children);
+
+async function parseGitHubError(response, fallback) {
+  let message = fallback;
+  try {
+    const body = await response.json();
+    if (body.message) message = body.message;
+  } catch {}
+  if (response.status === 401) return new Error('Token 无效或已过期');
+  if (response.status === 403) return new Error('没有访问权限，请检查 Token 的 Contents 权限');
+  if (response.status === 409 || response.status === 422) return new Error('远端文件已变化，请先拉取最新数据后再同步');
+  return new Error(`${fallback}：${message}`);
+}
+
+async function getRemoteFile() {
+  const response = await fetch(githubContentUrl(), { headers: githubHeaders() });
+  if (response.status === 404) return null;
+  if (!response.ok) throw await parseGitHubError(response, '读取仓库失败');
+  return response.json();
+}
+
+function decodeBase64Utf8(value) {
+  const binary = atob(value.replace(/\s/g, ''));
+  const bytes = Uint8Array.from(binary, char => char.charCodeAt(0));
+  return new TextDecoder().decode(bytes);
+}
+
+function encodeBase64Utf8(value) {
+  const bytes = new TextEncoder().encode(value);
+  let binary = '';
+  const chunkSize = 0x8000;
+  for (let index = 0; index < bytes.length; index += chunkSize) {
+    binary += String.fromCharCode(...bytes.subarray(index, index + chunkSize));
+  }
+  return btoa(binary);
+}
+
+async function pullFromGitHub() {
+  if (!config.owner || !config.repo) return openSettings();
+  if (dirty && todos.length && !confirm('本地有未同步更改。继续拉取会用远端数据替换当前列表，确定继续吗？')) return;
+
+  setBusy('pull-btn', true, '拉取中');
+  renderConnectionState('local', '正在拉取');
+  try {
+    const file = await getRemoteFile();
+    if (!file) {
+      showToast('仓库中还没有 todo.json，同步时会自动创建');
+      renderConnectionState();
+      return;
+    }
+    todos = normalizeTodos(JSON.parse(decodeBase64Utf8(file.content)));
+    localStorage.setItem(storageKey(DATA_KEY_PREFIX), JSON.stringify(cleanTodos()));
+    setDirty(false);
+    render();
+    showToast('已拉取仓库中的最新任务');
+  } catch (error) {
+    renderConnectionState('error', '拉取失败');
+    showToast(error.message);
+  } finally {
+    setBusy('pull-btn', false, '拉取');
   }
 }
-function renderAddChildForm(parentTodo, parentLevel) {
-  const form = document.createElement('form');
-  form.className = 'inline-form';
-  form.innerHTML = `
-    <input type="text" name="title" placeholder="子任务标题" required style="width:120px;">
-    <select name="priority">
-      <option value="medium" selected>中</option>
-      <option value="high">高</option>
-      <option value="low">低</option>
-    </select>
-    <input type="text" name="desc" placeholder="备注（可选）" style="width:120px;">
-    <button type="submit">添加</button>
-    <button type="button" class="cancel-btn">取消</button>
-  `;
-  form.onsubmit = e => {
-    e.preventDefault();
-    const title = form.title.value.trim();
-    const desc = form.desc.value.trim();
-    const priority = form.priority.value;
-    if (!title) return;
-    const child = {
-      id: genId(),
-      title,
-      desc,
-      priority,
-      createdAt: Date.now(),
-      completedAt: null,
-      children: [],
-      level: parentLevel + 1
+
+async function syncToGitHub() {
+  if (!config.owner || !config.repo) return openSettings();
+  if (!getToken()) {
+    openSettings();
+    const error = document.getElementById('settings-error');
+    error.textContent = '同步写入需要 Token';
+    error.hidden = false;
+    return;
+  }
+
+  setBusy('sync-btn', true, '同步中');
+  renderConnectionState('local', '正在同步');
+  const data = JSON.stringify(cleanTodos(), null, 2);
+
+  try {
+    const existing = await getRemoteFile();
+    const body = {
+      message: 'Sync todo data from web app',
+      content: encodeBase64Utf8(data)
     };
-    if (!parentTodo.children) parentTodo.children = [];
-    parentTodo.children.push(child);
-    delete parentTodo._showAddChildForm;
-    saveTodos();
-    render();
-  };
-  form.querySelector('.cancel-btn').onclick = () => {
-    delete parentTodo._showAddChildForm;
-    render();
-  };
-  return form;
+    if (existing?.sha) body.sha = existing.sha;
+
+    const response = await fetch(githubContentUrl(), {
+      method: 'PUT',
+      headers: githubHeaders(true),
+      body: JSON.stringify(body)
+    });
+    if (!response.ok) throw await parseGitHubError(response, '同步失败');
+    setDirty(false);
+    renderConnectionState('synced', '已同步');
+    showToast('任务已同步到 GitHub');
+  } catch (error) {
+    renderConnectionState('error', '同步失败');
+    showToast(error.message);
+    openManualSync(data);
+  } finally {
+    setBusy('sync-btn', false, '同步');
+  }
 }
-function renderEditForm(todo) {
-  const form = document.createElement('form');
-  form.className = 'inline-form';
-  form.innerHTML = `
-    <input type="text" name="title" value="${todo.title}" required style="width:120px;">
-    <select name="priority">
-      <option value="medium" ${todo.priority==='medium'?'selected':''}>中</option>
-      <option value="high" ${todo.priority==='high'?'selected':''}>高</option>
-      <option value="low" ${todo.priority==='low'?'selected':''}>低</option>
-    </select>
-    <input type="text" name="desc" value="${todo.desc||''}" style="width:120px;">
-    <button type="submit">保存</button>
-    <button type="button" class="cancel-btn">取消</button>
-  `;
-  form.onsubmit = e => {
-    e.preventDefault();
-    todo.title = form.title.value.trim();
-    todo.desc = form.desc.value.trim();
-    todo.priority = form.priority.value;
-    delete todo._showEditForm;
-    saveTodos();
-    render();
-  };
-  form.querySelector('.cancel-btn').onclick = () => {
-    delete todo._showEditForm;
-    render();
-  };
-  return form;
+
+function setBusy(buttonId, busy, label) {
+  const button = document.getElementById(buttonId);
+  button.disabled = busy;
+  button.textContent = label;
 }
+
+function openManualSync(data) {
+  document.getElementById('manual-sync-data').value = data;
+  document.getElementById('manual-sync-dialog').showModal();
+}
+
+function setupEvents() {
+  document.getElementById('add-todo').addEventListener('submit', event => {
+    event.preventDefault();
+    const titleInput = document.getElementById('new-todo-title');
+    const noteInput = document.getElementById('new-todo-desc');
+    const priorityInput = document.getElementById('new-todo-priority');
+    const error = document.getElementById('title-error');
+    const title = titleInput.value.trim();
+    if (!title) {
+      error.hidden = false;
+      titleInput.focus();
+      return;
+    }
+    error.hidden = true;
+    todos.push(createTodo(title, noteInput.value.trim(), priorityInput.value));
+    persistTodos();
+    titleInput.value = '';
+    noteInput.value = '';
+    priorityInput.value = 'medium';
+    currentTab = 'active';
+    syncTabState();
+    render();
+    titleInput.focus();
+    showToast('任务已添加');
+  });
+
+  document.getElementById('new-todo-title').addEventListener('input', event => {
+    if (event.target.value.trim()) document.getElementById('title-error').hidden = true;
+  });
+
+  document.getElementById('tab-active').addEventListener('click', () => setTab('active'));
+  document.getElementById('tab-completed').addEventListener('click', () => setTab('completed'));
+  document.querySelector('.tabs').addEventListener('keydown', event => {
+    if (!['ArrowLeft', 'ArrowRight'].includes(event.key)) return;
+    event.preventDefault();
+    setTab(currentTab === 'active' ? 'completed' : 'active');
+    document.getElementById(`tab-${currentTab}`).focus();
+  });
+
+  document.getElementById('search-input').addEventListener('input', event => {
+    searchQuery = event.target.value.trim().toLowerCase();
+    render();
+  });
+  document.getElementById('priority-filter').addEventListener('change', event => {
+    priorityFilter = event.target.value;
+    render();
+  });
+
+  document.getElementById('settings-btn').addEventListener('click', openSettings);
+  document.getElementById('pull-btn').addEventListener('click', pullFromGitHub);
+  document.getElementById('sync-btn').addEventListener('click', syncToGitHub);
+
+  document.getElementById('settings-form').addEventListener('submit', event => {
+    event.preventDefault();
+    const owner = document.getElementById('github-owner').value.trim();
+    const repo = document.getElementById('github-repo').value.trim();
+    const token = document.getElementById('github-token').value.trim();
+    const remember = document.getElementById('remember-token').checked;
+    const message = validateRepository(owner, repo);
+    const error = document.getElementById('settings-error');
+    if (message) {
+      error.textContent = message;
+      error.hidden = false;
+      return;
+    }
+    switchWorkspace({ owner, repo });
+    setToken(token, remember);
+    document.getElementById('settings-dialog').close();
+    render();
+    showToast('设置已保存。可点击“拉取”读取仓库数据');
+  });
+
+  document.getElementById('toggle-token-btn').addEventListener('click', event => {
+    const input = document.getElementById('github-token');
+    const show = input.type === 'password';
+    input.type = show ? 'text' : 'password';
+    event.currentTarget.textContent = show ? '隐藏' : '显示';
+  });
+
+  document.getElementById('clear-config-btn').addEventListener('click', () => {
+    persistTodos(false);
+    config = { owner: '', repo: '' };
+    localStorage.removeItem(CONFIG_KEY);
+    setToken('', false);
+    localStorage.setItem(storageKey(DATA_KEY_PREFIX), JSON.stringify(cleanTodos()));
+    localStorage.setItem(storageKey(DIRTY_KEY_PREFIX), 'true');
+    dirty = true;
+    document.getElementById('settings-dialog').close();
+    renderConnectionState();
+    showToast('GitHub 配置已清除，本地任务仍然保留');
+  });
+
+  document.querySelectorAll('[data-close-dialog]').forEach(button => {
+    button.addEventListener('click', () => document.getElementById(button.dataset.closeDialog).close());
+  });
+
+  document.querySelectorAll('dialog').forEach(dialog => {
+    dialog.addEventListener('click', event => {
+      if (event.target === dialog) dialog.close();
+    });
+  });
+
+  document.getElementById('copy-data-btn').addEventListener('click', async () => {
+    const value = document.getElementById('manual-sync-data').value;
+    try {
+      await navigator.clipboard.writeText(value);
+      showToast('数据已复制');
+    } catch {
+      const textarea = document.getElementById('manual-sync-data');
+      textarea.select();
+      document.execCommand('copy');
+      showToast('数据已复制');
+    }
+  });
+
+  document.getElementById('download-data-btn').addEventListener('click', () => {
+    const value = document.getElementById('manual-sync-data').value;
+    const url = URL.createObjectURL(new Blob([value], { type: 'application/json' }));
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = 'todo.json';
+    link.click();
+    URL.revokeObjectURL(url);
+  });
+
+  document.addEventListener('keydown', event => {
+    const element = event.target;
+    const typing = element.matches('input, textarea, select, [contenteditable="true"]');
+    if (typing || event.ctrlKey || event.metaKey || event.altKey) return;
+    if (event.key === '/' ) {
+      event.preventDefault();
+      document.getElementById('search-input').focus();
+    }
+    if (event.key.toLowerCase() === 'n') {
+      event.preventDefault();
+      document.getElementById('new-todo-title').focus();
+    }
+  });
+}
+
+function setTab(tab) {
+  currentTab = tab;
+  syncTabState();
+  render();
+}
+
+function syncTabState() {
+  ['active', 'completed'].forEach(tab => {
+    const button = document.getElementById(`tab-${tab}`);
+    const selected = tab === currentTab;
+    button.classList.toggle('active', selected);
+    button.setAttribute('aria-selected', String(selected));
+  });
+}
+
+document.addEventListener('DOMContentLoaded', async () => {
+  loadConfig();
+  await loadInitialTodos();
+  setupEvents();
+  syncTabState();
+  render();
+});
